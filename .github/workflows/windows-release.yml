@@ -1,0 +1,121 @@
+name: Windows release
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+permissions:
+  contents: write
+concurrency:
+  group: windows-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.event.pull_request.merged && github.head_ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.5.1
+      - run: pnpm install --frozen-lockfile
+      - name: Validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargoVersion = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "(.*?)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.[1-9][0-9]*)?$' -or
+              (Get-Content package.json -Raw | ConvertFrom-Json).version -cne $version -or $cargoVersion -cne $version) {
+            throw 'Use matching release versions in package.json, tauri.conf.json and Cargo.toml'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - run: pnpm lint
+      - run: pnpm build
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Prepare signed build configuration
+        shell: pwsh
+        run: |
+          $root = 'src-tauri/resources/telegram-proxy'
+          $hashes = Get-Content "$root/sha256.json" -Raw | ConvertFrom-Json -AsHashtable
+          $proxy = 'src-tauri/binaries/TgWsProxy/tg-ws-proxy-x86_64-pc-windows-msvc.exe'
+          if ((Get-FileHash -LiteralPath $proxy).Hash -cne $hashes.Executable -or
+              @(Get-ChildItem "$root/flowseal-runtime" -File -Recurse).Count -ne $hashes.Runtime.Count) {
+            throw 'Unexpected Telegram proxy bundle'
+          }
+          foreach ($entry in $hashes.Runtime.GetEnumerator()) {
+            if ((Get-FileHash -LiteralPath (Join-Path $root $entry.Key)).Hash -cne $entry.Value) {
+              throw "Unexpected Flowseal runtime file: $($entry.Key)"
+            }
+          }
+          '{"bundle":{"createUpdaterArtifacts":true}}' | Set-Content src-tauri/ci-release.json
+      - name: Build signed NSIS installer
+        uses: tauri-apps/tauri-action@v1
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tauriScript: node node_modules/@tauri-apps/cli/tauri.js
+          args: --bundles nsis --config src-tauri/ci-release.json -- --locked
+      - name: Verify signed installer
+        id: installer
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          $env:OBHOD_SIGNED_INSTALLER = $installers[0].FullName
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --test updates -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'Signed update checks failed' }
+          "path=$env:OBHOD_SIGNED_INSTALLER" >> $env:GITHUB_OUTPUT
+      - name: Collect corresponding third-party source
+        shell: pwsh
+        run: |
+          $sources = @(
+            @{
+              File = 'WinDivert-2.2.2-source.zip'
+              Url = 'https://codeload.github.com/basil00/WinDivert/zip/refs/tags/v2.2.2'
+              Hash = '65EC79C9E6AFA99F648A3F4D1F6DB794640B40D0B65BD438770EA503EE14ECB7'
+            },
+            @{
+              File = 'cygwin-3.4.10-1-src.tar.xz'
+              Url = 'https://ftp.cvut.cz/mirrors/cygwin.com/x86_64/release/cygwin/cygwin-3.4.10-1-src.tar.xz'
+              Hash = 'AC70AF0D4E644732F74946F55F7BAFE010BAB9B9DA39A9327C3F0367F1FA43A2'
+            }
+          )
+          $downloaded = foreach ($source in $sources) {
+            $path = Join-Path $env:RUNNER_TEMP $source.File
+            Invoke-WebRequest -Uri $source.Url -OutFile $path
+            if ((Get-FileHash -LiteralPath $path).Hash -cne $source.Hash) {
+              throw "Unexpected source archive: $($source.File)"
+            }
+            $path
+          }
+          Compress-Archive -LiteralPath $downloaded -DestinationPath third-party-sources.zip
+      - name: Create release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          INSTALLER: ${{ steps.installer.outputs.path }}
+          RELEASE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        shell: pwsh
+        run: |
+          $tag = "v$env:VERSION"
+          $name = [Uri]::EscapeDataString((Split-Path -Leaf $env:INSTALLER))
+          $signature = (Get-Content -LiteralPath "$env:INSTALLER.sig" -Raw).Trim()
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/$name"
+          $manifest = @{
+            version = $env:VERSION
+            pub_date = [DateTime]::UtcNow.ToString('o')
+            platforms = @{ 'windows-x86_64' = @{ signature = $signature; url = $url } }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8NoBOM
+          # The updater uses GitHub's latest release, which excludes GitHub pre-releases.
+          $notices = 'src-tauri/resources/third-party/THIRD-PARTY-NOTICES.txt'
+          gh release create $tag $env:INSTALLER latest.json $notices third-party-sources.zip --target $env:RELEASE_SHA --draft --title "Obhod $env:VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the release draft' }
