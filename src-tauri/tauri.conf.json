@@ -1,11 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "obhod",
-  "version": "0.1.0",
+  "productName": "Obhod",
+  "version": "0.1.0-beta.1",
   "identifier": "obhod.app",
   "build": {
-    "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "beforeDevCommand": "pnpm run dev:ui --strictPort",
+    "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
@@ -17,22 +17,38 @@
         "height": 700,
         "resizable": true,
         "fullscreen": false,
-        "maximized": true
+        "maximized": true,
+        "visible": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEQ3MEY5MzI0NkYwNkQ0QjkKUldTNTFBWnZKSk1QMTErVG1sMkxRNnQ5NkJ6Q1JDS2FlWnZHbzRnWXRNNHlpNWF2WElJWm5PVm4K",
+      "endpoints": ["https://github.com/ROYWOODEN/Obhod/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
     }
   },
   "bundle": {
+    "windows": {
+      "nsis": { "installMode": "perMachine", "installerHooks": "windows/startup.nsh" }
+    },
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "resources/zapret/flowseal-1.10.4/*.bat": "resources/zapret/flowseal-1.10.4/",
+      "resources/zapret/flowseal-1.10.4/bin/*": "resources/zapret/flowseal-1.10.4/bin/",
+      "resources/zapret/flowseal-1.10.4/lists/*.txt": "resources/zapret/flowseal-1.10.4/lists/",
+      "resources/telegram-proxy/flowseal-runtime/": "flowseal-runtime/",
+      "resources/telegram-proxy/LICENSES.txt": "resources/telegram-proxy/LICENSES.txt",
+      "resources/third-party/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
+    },
     "active": true,
-    "targets": "all",
-    "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns",
-      "icons/icon.ico"
-    ]
+    "targets": ["nsis"],
+    "externalBin": ["binaries/TgWsProxy/tg-ws-proxy"],
+    "icon": ["branding/obhod.ico"]
   }
 }

@@ -1,0 +1,4 @@
+# Preserve the packaged bytes and the upstream whitespace in vendored files.
+/src-tauri/resources/telegram-proxy/flowseal-runtime/** -text
+/src-tauri/resources/telegram-proxy/flowseal-runtime/cryptography-46.0.5.dist-info/METADATA whitespace=-blank-at-eof
+/src-tauri/resources/zapret/flowseal-1.10.4/service.bat whitespace=-blank-at-eol

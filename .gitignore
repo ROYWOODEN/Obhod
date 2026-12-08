@@ -11,6 +11,12 @@ node_modules
 dist
 dist-ssr
 *.local
+/.ai/
+.env
+.env.*
+!.env.example
+*.key
+*.dpapi
 
 # Editor directories and files
 .vscode/*
