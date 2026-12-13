@@ -126,6 +126,16 @@ pub fn engine_status(engine: State<'_, Engine>) -> Status {
 fn notify(app: &AppHandle, s: &Status) {
     let _ = app.emit("engine-changed", s);
 }
+fn apply_lists(package: &mut Package, choice: &Choice) {
+    for file in USERS {
+        if let Some(value) = choice.lists.get(file) {
+            package
+                .files
+                .insert(format!("lists/{file}"), STANDARD.encode(value));
+        }
+    }
+}
+
 fn supervise(
     app: &AppHandle,
     id: u64,
@@ -138,14 +148,7 @@ fn supervise(
     } else {
         package(app)?
     };
-    for file in USERS {
-        let key = format!("lists/{file}");
-        if let Some(value) = choice.lists.get(file) {
-            p.files.insert(key, STANDARD.encode(value));
-        } else {
-            p.files.entry(key).or_default();
-        }
-    }
+    apply_lists(&mut p, &choice);
     let payload = serde_json::to_vec(&worker::Request {
         package: p,
         strategy: choice.strategy,
@@ -308,6 +311,7 @@ fn start(
     }
     let engine = app.state::<Engine>();
     let mut s = engine.0.lock().unwrap();
+    crate::updates::allow_start(&app).map_err(|_| "Update installation in progress")?;
     if matches!(s.status.phase.as_str(), "starting" | "running" | "stopping") {
         return Err("zapret is active".into());
     }

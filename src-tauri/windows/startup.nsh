@@ -50,15 +50,24 @@
       IntOp $1 $1 & 0x400
       ${If} $1 == 0
         SetOutPath "$0\${OBHOD_COMPONENT_DIR}"
+        StrCpy $1 1
+        ClearErrors
         ${If} ${FileExists} "$OUTDIR\${OBHOD_STARTUP_EXE}"
-          ExecWait '"$OUTDIR\${OBHOD_STARTUP_EXE}" --uninstall-zapret-startup'
+          ExecWait '"$OUTDIR\${OBHOD_STARTUP_EXE}" --uninstall-zapret-startup' $1
         ${ElseIf} ${FileExists} "$OUTDIR\${OBHOD_REPAIR_EXE}"
-          ExecWait '"$OUTDIR\${OBHOD_REPAIR_EXE}" --uninstall-zapret-startup'
+          ExecWait '"$OUTDIR\${OBHOD_REPAIR_EXE}" --uninstall-zapret-startup' $1
+        ${EndIf}
+        ${If} ${Errors}
+          StrCpy $1 1
         ${EndIf}
         SetOutPath "$TEMP"
-        Delete "$0\${OBHOD_COMPONENT_DIR}\${OBHOD_STARTUP_EXE}"
-        Delete "$0\${OBHOD_COMPONENT_DIR}\${OBHOD_REPAIR_EXE}"
-        RMDir "$0\${OBHOD_COMPONENT_DIR}"
+        ${If} $1 == 0
+          Delete "$0\${OBHOD_COMPONENT_DIR}\${OBHOD_STARTUP_EXE}"
+          Delete "$0\${OBHOD_COMPONENT_DIR}\${OBHOD_REPAIR_EXE}"
+          RMDir "$0\${OBHOD_COMPONENT_DIR}"
+        ${Else}
+          DetailPrint "Could not remove Obhod startup tasks. Startup files were preserved."
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     Pop $1

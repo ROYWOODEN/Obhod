@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { computed, reactive, ref, watch } from 'vue'
-import { bundledBuild, lists, selected, selectedStrategy, type Build } from './zapret'
+import { bundledBuild, lists, selected, selectedStrategy, type Build, type ListFile } from './zapret'
 import { tr } from './i18n'
 
 export const desktop = isTauri()
@@ -92,15 +92,24 @@ function engineChoice(): Preferences {
     lists: { ...lists },
   }
 }
-function save() {
-  const snapshot = engineChoice()
+function save(change?: { file: ListFile; value: string }) {
   queued = queued
     .catch(() => undefined)
-    .then(() => invoke<void>('engine_configure', { choice: snapshot }))
+    .then(async () => {
+      // Include lists committed by earlier writes, never their unconfirmed drafts.
+      const choice = engineChoice()
+      if (change) choice.lists[change.file] = change.value
+      await invoke<void>('engine_configure', { choice })
+      if (change) lists[change.file] = change.value
+    })
   void queued.catch((e) => {
     engineError.value = String(e)
   })
   return queued
+}
+export async function saveList(file: ListFile, value: string) {
+  engineError.value = ''
+  await save({ file, value })
 }
 export async function initializeEngine() {
   if (!desktop) return
@@ -119,7 +128,9 @@ export async function initializeEngine() {
     autoEngine.value = prefs.autoStart
     await save()
     ready.value = true
-    watch([lists, selected, autoEngine], save, { deep: true })
+    watch([selected, autoEngine], () => {
+      void save()
+    })
   } catch (e) {
     engineError.value = String(e)
   }

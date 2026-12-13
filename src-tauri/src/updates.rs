@@ -1,9 +1,24 @@
 use serde::Serialize;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 #[derive(Default)]
-pub struct Pending(Mutex<Option<Update>>);
+pub struct Pending {
+    update: Mutex<Option<Update>>,
+    installing: AtomicBool,
+}
+
+// Check under the component's state lock, which the installer takes again to stop it.
+pub(crate) fn allow_start(app: &AppHandle) -> Result<(), &'static str> {
+    if app.state::<Pending>().installing.load(Ordering::Acquire) {
+        Err("update_installing")
+    } else {
+        Ok(())
+    }
+}
 #[derive(Serialize)]
 pub struct Release {
     version: String,
@@ -25,7 +40,7 @@ pub async fn update_check(
             version: u.version.clone(),
             notes: u.body.clone().unwrap_or_default(),
         });
-        *pending.0.lock().unwrap() = update;
+        *pending.update.lock().unwrap() = update;
         Ok(version)
     }
     .await;
@@ -37,7 +52,7 @@ pub async fn update_check(
 #[tauri::command]
 pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Result<(), String> {
     let update = pending
-        .0
+        .update
         .lock()
         .unwrap()
         .take()
@@ -56,6 +71,17 @@ pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Resu
             crate::journal::record(&app, "app", &e.to_string());
             e.to_string()
         })?;
+    if pending.installing.swap(true, Ordering::AcqRel) {
+        return Err("Update installation already in progress".into());
+    }
+    let result = install(&app, update, bytes).await;
+    if result.is_err() {
+        pending.installing.store(false, Ordering::Release);
+    }
+    result
+}
+
+async fn install(app: &AppHandle, update: Update, bytes: Vec<u8>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let handle = app.clone();
@@ -86,10 +112,10 @@ pub async fn update_install(app: AppHandle, pending: State<'_, Pending>) -> Resu
         })
         .await
         .map_err(|e| e.to_string())?
-        .inspect_err(|e| crate::journal::record(&app, "app", e))?;
+        .inspect_err(|e| crate::journal::record(app, "app", e))?;
     }
     update.install(bytes).map_err(|e| {
-        crate::journal::record(&app, "app", &e.to_string());
+        crate::journal::record(app, "app", &e.to_string());
         e.to_string()
     })
 }
