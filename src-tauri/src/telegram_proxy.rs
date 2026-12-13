@@ -197,6 +197,7 @@ impl Proxy {
     }
 
     fn start_locked(&self, app: &AppHandle, state: &mut Runtime) -> ProxyResult<()> {
+        crate::updates::allow_start(app)?;
         if state.closing || state.phase == Phase::Stopping {
             return Err("proxy_busy");
         }
@@ -230,6 +231,9 @@ impl Proxy {
 
     fn stop(&self, app: &AppHandle, restart: bool) -> ProxyResult<Snapshot> {
         let mut state = self.0.lock().unwrap();
+        if restart {
+            crate::updates::allow_start(app)?;
+        }
         if state.phase == Phase::Stopping {
             if restart {
                 return Err("proxy_busy");
@@ -585,7 +589,7 @@ fn connection(state: &Runtime) -> ProxyResult<Connection> {
 }
 
 #[tauri::command]
-pub(crate) fn proxy_rotate_secret(
+pub(crate) async fn proxy_rotate_secret(
     app: AppHandle,
     proxy: State<'_, Proxy>,
 ) -> ProxyResult<Snapshot> {
@@ -599,18 +603,23 @@ pub(crate) fn proxy_rotate_secret(
         .ok_or("settings_unavailable")?
         .clone();
     settings.secret = new_secret()?;
-    save_settings(
-        state.path.as_deref().ok_or("settings_unavailable")?,
-        &settings,
-    )?;
-    state.settings = Some(settings);
+    let path = state.path.clone().ok_or("settings_unavailable")?;
+    let restart = state.process.is_some();
     if let Some(process) = &mut state.process {
+        crate::updates::allow_start(&app)?;
         terminate(&mut process.child)?;
-        state.restart = true;
-        state.phase = Phase::Stopping;
+        process.child.wait().map_err(|_| "stop_failed")?;
+        state.process.take();
+        state.phase = Phase::Stopped;
         state.failure = None;
+        state.broadcast(&app, "stopped", None);
     }
+    save_settings(&path, &settings)?;
+    state.settings = Some(settings);
     state.broadcast(&app, "secret_rotated", None);
+    if restart {
+        proxy.start_locked(&app, &mut state)?;
+    }
     Ok(state.snapshot())
 }
 

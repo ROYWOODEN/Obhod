@@ -24,6 +24,9 @@ use windows_sys::Win32::{
     },
 };
 
+pub const STAGED_PREFIX: &str = "Obhod-run-";
+pub const STAGED_RANDOM_LEN: usize = 6;
+
 struct Handle(SC_HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -106,11 +109,38 @@ pub fn display_path(path: &str) -> &str {
 fn normalized(path: &str) -> String {
     display_path(path).replace('/', r"\").to_lowercase()
 }
+
+pub fn is_staged_image(path: &str, root: &Path) -> bool {
+    let path = normalized(path);
+    let root = normalized(&root.to_string_lossy());
+    let Ok(relative) = Path::new(&path).strip_prefix(&root) else {
+        return false;
+    };
+    let mut parts = relative.components();
+    let Some(std::path::Component::Normal(directory)) = parts.next() else {
+        return false;
+    };
+    let prefix = STAGED_PREFIX.to_ascii_lowercase();
+    let valid_directory = directory
+        .to_str()
+        .and_then(|name| name.strip_prefix(&prefix))
+        .is_some_and(|suffix| {
+            suffix.len() == STAGED_RANDOM_LEN
+                && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    valid_directory && parts.as_path() == Path::new(r"bin\windivert64.sys")
+}
+
 pub fn registered_image() -> Result<Option<String>> {
-    open("WinDivert", SERVICE_QUERY_CONFIG)?
-        .as_ref()
-        .map(image)
-        .transpose()
+    let Some(service) = open("WinDivert", SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)? else {
+        return Ok(None);
+    };
+    // Refresh SCM's state after a pending driver unload before treating the path as occupied.
+    let mut state = SERVICE_STATUS::default();
+    if unsafe { QueryServiceStatus(service.0, &mut state) } == 0 {
+        return Err(format!("WinDivert status: {}", io::Error::last_os_error()));
+    }
+    image(&service).map(Some)
 }
 
 fn open_for_stop() -> Result<Option<Handle>> {
@@ -140,8 +170,22 @@ pub fn unload_conflict(expected: &str) -> Result<()> {
         None => error,
     })?;
     drop(service);
-    if registered_image()?.is_some() {
-        return Err("WinDivert is still registered".into());
+    wait_for_removal(&path)
+}
+
+fn wait_for_removal(expected: &str) -> Result<()> {
+    let expected = normalized(expected);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while let Some(registered) = registered_image()? {
+        if normalized(&registered) != expected {
+            return Err(format!(
+                "Another WinDivert driver was registered: {registered}"
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err("WinDivert is still registered".into());
+        }
+        thread::sleep(Duration::from_millis(100));
     }
     Ok(())
 }
@@ -276,12 +320,13 @@ pub fn release(root: &Path) -> Result<()> {
     let Some(service) = open_for_stop()? else {
         return Ok(());
     };
-    if normalized(&image(&service)?)
-        != normalized(&root.join("bin/windivert64.sys").to_string_lossy())
-    {
-        return Ok(());
+    let path = image(&service)?;
+    if normalized(&path) != normalized(&root.join("bin/windivert64.sys").to_string_lossy()) {
+        return Err(format!("Another WinDivert driver was registered: {path}"));
     }
-    stop_and_delete(&service)
+    stop_and_delete(&service)?;
+    drop(service);
+    wait_for_removal(&path)
 }
 
 fn stop_and_delete(service: &Handle) -> Result<()> {
@@ -369,5 +414,29 @@ mod tests {
         assert!(!matches_executable(r"C:\My Zapret\bin\other.exe", &winws));
         assert!(!matches_executable("winws.exe", &winws));
         assert!(expected_winws(r"C:\My Zapret\bin\other.sys").is_none());
+    }
+
+    #[test]
+    fn recognizes_only_staged_obhod_driver_paths() {
+        let installed = Path::new(r"C:\Program Files\Obhod Startup");
+        let program_files = Path::new(r"C:\Program Files");
+        assert!(is_staged_image(
+            r"\??\C:\PROGRAM FILES\Obhod Startup\Obhod-run-4XyRqB\bin\WinDivert64.sys",
+            installed
+        ));
+        assert!(is_staged_image(
+            r"\\?\C:\Program Files\Obhod-run-aB12Cd\bin\WinDivert64.sys",
+            program_files
+        ));
+        for path in [
+            r"C:\Program Files\Other App\Obhod-run-4XyRqB\bin\WinDivert64.sys",
+            r"C:\Program Files\Obhod Startup Backup\Obhod-run-4XyRqB\bin\WinDivert64.sys",
+            r"C:\Program Files\Obhod Startup\Obhod-run-old\bin\WinDivert64.sys",
+            r"C:\Program Files\Obhod Startup\Obhod-run-4XyRqB\..\bin\WinDivert64.sys",
+            r"C:\Program Files\Obhod Startup\Obhod-run-4XyRqB\bin\Another.sys",
+        ] {
+            assert!(!is_staged_image(path, installed), "{path}");
+            assert!(!is_staged_image(path, program_files), "{path}");
+        }
     }
 }

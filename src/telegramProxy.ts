@@ -131,6 +131,7 @@ export function proxyMessage(code: string) {
       'Не удалось остановить процесс прокси.',
       'The proxy process could not be stopped.',
     ),
+    update_installing: tr('Идёт установка обновления.', 'An update is being installed.'),
     proxy_busy: tr(
       'Дождитесь завершения текущего действия.',
       'Wait for the current operation to finish.',

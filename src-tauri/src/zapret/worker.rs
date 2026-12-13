@@ -1,4 +1,5 @@
 use super::build::{profile, supported, Package, Result, LIMIT};
+use super::driver;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,7 +7,11 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
-    os::windows::{ffi::OsStringExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
@@ -14,7 +19,8 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    System::Com::CoTaskMemFree,
+    Foundation::{GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS},
+    System::{Com::CoTaskMemFree, Threading::CreateMutexW},
     UI::{
         Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath, ShellExecuteW},
         WindowsAndMessaging::SW_HIDE,
@@ -261,7 +267,30 @@ fn system_root() -> Result<PathBuf> {
     }
     Ok(PathBuf::from(OsString::from_wide(&buf[..n])))
 }
-fn run(mut request: Request, stream: &TcpStream, automatic: bool) -> Result<()> {
+fn worker_lock(name: &str) -> Result<OwnedHandle> {
+    // The global object's lifetime covers driver inspection through final cleanup.
+    let name = wide(name);
+    let raw = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let error = unsafe { GetLastError() };
+    let busy = "zapret is already running";
+    if raw.is_null() {
+        return Err(if error == ERROR_ACCESS_DENIED {
+            busy.into()
+        } else {
+            format!(
+                "Cannot lock zapret: {}",
+                std::io::Error::from_raw_os_error(error as i32)
+            )
+        });
+    }
+    let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if error == ERROR_ALREADY_EXISTS {
+        return Err(busy.into());
+    }
+    Ok(handle)
+}
+
+fn prepare_package(mut request: Request, automatic: bool) -> Request {
     if automatic {
         // Scheduled startup accepts a choice of installed profile and user lists only.
         let mut bundled = startup_bundle();
@@ -274,17 +303,42 @@ fn run(mut request: Request, stream: &TcpStream, automatic: bool) -> Result<()> 
         request.package = bundled;
         request.diagnostics.clear();
     }
-    if request.diagnostics.is_empty() && !automatic {
-        if !resolve_driver_conflict(stream)? {
+    for file in super::build::USERS {
+        request
+            .package
+            .files
+            .entry(format!("lists/{file}"))
+            .or_default();
+    }
+    request
+}
+
+fn run(request: Request, stream: &TcpStream, automatic: bool) -> Result<()> {
+    let _lock = worker_lock(r"Global\Obhod.Zapret.Worker")?;
+    let request = prepare_package(request, automatic);
+    let program_files = protected_root()?;
+    let runtime_root =
+        crate::startup_task::protected_dir().unwrap_or_else(|_| program_files.clone());
+    if let Some(path) = driver::registered_image()? {
+        if driver::is_staged_image(&path, &runtime_root)
+            || driver::is_staged_image(&path, &program_files)
+        {
+            driver::unload_conflict(&path).map_err(|error| {
+                format!(
+                    "Could not release Obhod WinDivert ({}): {error}",
+                    driver::display_path(&path)
+                )
+            })?;
+        } else if automatic || !request.diagnostics.is_empty() {
+            return Err(format!("WinDivert already registered: {path}"));
+        } else if !resolve_driver_conflict(stream, &path)? {
             return Ok(());
         }
-    } else if let Some(path) = super::driver::registered_image()? {
-        return Err(format!("WinDivert already registered: {path}"));
     }
     let package = request.package;
-    let runtime_root = crate::startup_task::protected_dir().or_else(|_| protected_root())?;
     let temp = tempfile::Builder::new()
-        .prefix("Obhod-run-")
+        .prefix(driver::STAGED_PREFIX)
+        .rand_bytes(driver::STAGED_RANDOM_LEN)
         .tempdir_in(runtime_root)
         .map_err(|e| e.to_string())?;
     let result = run_staged(
@@ -294,7 +348,7 @@ fn run(mut request: Request, stream: &TcpStream, automatic: bool) -> Result<()> 
         stream,
         temp.path(),
     );
-    let cleanup = super::driver::release(temp.path());
+    let cleanup = driver::release(temp.path());
     let path = temp.keep();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let removed = loop {
@@ -354,8 +408,11 @@ fn run_staged(
         if index >= 64 {
             return Err("Too many diagnostic profiles".into());
         }
+        if let Some(path) = driver::registered_image()? {
+            return Err(format!("WinDivert already registered: {path}"));
+        }
         let result = run_profile(&package, strategy, stream, root, true);
-        super::driver::release(root)?;
+        driver::release(root)?;
         match result {
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -372,18 +429,14 @@ fn run_staged(
     Ok(())
 }
 
-fn resolve_driver_conflict(mut stream: &TcpStream) -> Result<bool> {
-    let Some(path) = super::driver::registered_image()? else {
-        return Ok(true);
-    };
-    let data =
-        serde_json::to_string(super::driver::display_path(&path)).map_err(|e| e.to_string())?;
+fn resolve_driver_conflict(mut stream: &TcpStream, path: &str) -> Result<bool> {
+    let data = serde_json::to_string(driver::display_path(path)).map_err(|e| e.to_string())?;
     stream.set_read_timeout(None).map_err(|e| e.to_string())?;
     writeln!(stream, "DRIVER_CONFLICT {data}").map_err(|e| e.to_string())?;
     if !driver_unload_confirmed(stream)? {
         return Ok(false);
     }
-    super::driver::unload_conflict(&path).map_err(|e| format!("WinDivert unload failed: {e}"))?;
+    driver::unload_conflict(path).map_err(|e| format!("WinDivert unload failed: {e}"))?;
     Ok(true)
 }
 
@@ -583,6 +636,48 @@ mod tests {
             .filter(|s| s.ends_with(".bat") && *s != "service.bat")
         {
             arguments(&p, k, Path::new("C:/QA path")).unwrap_or_else(|e| panic!("{k}: {e}"));
+        }
+    }
+
+    #[test]
+    fn worker_lock_excludes_a_second_worker_until_drop() {
+        let name = format!(r"Global\Obhod.Test.{}", uuid::Uuid::new_v4());
+        let first = worker_lock(&name).unwrap();
+        assert_eq!(worker_lock(&name).unwrap_err(), "zapret is already running");
+        drop(first);
+        assert!(worker_lock(&name).is_ok());
+    }
+
+    #[test]
+    fn ipset_distinguishes_missing_and_empty_in_both_launch_modes() {
+        let key = "lists/ipset-all.txt";
+        let original = startup_bundle().files[key].clone();
+        assert!(!original.is_empty());
+        for automatic in [false, true] {
+            for empty in [false, true] {
+                let mut package = if automatic {
+                    Package::default()
+                } else {
+                    startup_bundle()
+                };
+                let mut choice = super::super::Choice::default();
+                if empty {
+                    choice.lists.insert("ipset-all.txt".into(), String::new());
+                }
+                super::super::apply_lists(&mut package, &choice);
+                let request = prepare_package(
+                    Request {
+                        package,
+                        strategy: String::new(),
+                        diagnostics: vec![],
+                    },
+                    automatic,
+                );
+                assert_eq!(
+                    request.package.files[key],
+                    if empty { "" } else { &original }
+                );
+            }
         }
     }
 

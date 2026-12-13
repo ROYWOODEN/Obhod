@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { desktop, ready, engineError } from '../engine'
+import { desktop, ready, engineError, saveList } from '../engine'
 import { tr } from '../i18n'
 import {
   bundledBuild,
@@ -8,7 +8,6 @@ import {
   files,
   getList,
   listDrafts,
-  lists,
   referenceFiles,
   tidyList,
   type ListFile,
@@ -56,9 +55,19 @@ const text = computed({
   },
 })
 
-function save() {
-  lists[activeFile.value] = text.value
-  delete listDrafts[activeFile.value]
+const saving = ref(false)
+async function save() {
+  const file = activeFile.value
+  const value = text.value
+  saving.value = true
+  try {
+    await saveList(file, value)
+    if (listDrafts[file] === value) delete listDrafts[file]
+  } catch {
+    // The engine reports the error. Keep the draft available for export or retry.
+  } finally {
+    saving.value = false
+  }
 }
 
 function exportList() {
@@ -133,7 +142,7 @@ function exportList() {
         <button
           class="button primary"
           type="button"
-          :disabled="!desktop || text === savedText || !ready"
+          :disabled="!desktop || text === savedText || !ready || saving"
           @click="save"
         >
           {{ tr('Сохранить', 'Save') }}
