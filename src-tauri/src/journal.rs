@@ -5,10 +5,12 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 static LOCK: Mutex<()> = Mutex::new(());
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(default)]
+    id: String,
     time: u64,
     source: String,
     message: String,
@@ -17,7 +19,7 @@ pub fn record(app: &AppHandle, source: &str, message: &str) {
     let Ok(dir) = app.path().app_local_data_dir().map(|p| p.join("logs")) else {
         return;
     };
-    let _guard = LOCK.lock().unwrap();
+    let guard = LOCK.lock().unwrap();
     if fs::create_dir_all(&dir).is_err() {
         return;
     }
@@ -26,6 +28,7 @@ pub fn record(app: &AppHandle, source: &str, message: &str) {
         let _ = fs::rename(&path, dir.join("previous.jsonl"));
     }
     let entry = Entry {
+        id: uuid::Uuid::new_v4().to_string(),
         time: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -35,16 +38,23 @@ pub fn record(app: &AppHandle, source: &str, message: &str) {
     };
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         if let Ok(s) = serde_json::to_string(&entry) {
-            let _ = writeln!(f, "{s}");
+            if writeln!(f, "{s}").is_err() {
+                return;
+            }
         }
     }
+    drop(guard);
+    let _ = app.emit("journal-entry", entry);
 }
 #[tauri::command]
 pub fn journal_ui_error(app: AppHandle, message: String) {
     record(&app, "app", &message)
 }
 #[tauri::command]
-pub fn journal_entries(app: AppHandle) -> Result<Vec<Entry>, String> {
+pub async fn journal_entries(app: AppHandle) -> Result<Vec<Entry>, String> {
+    crate::blocking(move || read_entries(app)).await
+}
+fn read_entries(app: AppHandle) -> Result<Vec<Entry>, String> {
     let dir = app
         .path()
         .app_local_data_dir()

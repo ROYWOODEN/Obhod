@@ -99,10 +99,7 @@ fn game_ranges(p: &Package) -> Result<(String, String)> {
         }
     }
     for r in [tcp, udp] {
-        if !r
-            .split([',', '-'])
-            .all(|p| p.parse::<u16>().is_ok_and(|x| x > 0))
-        {
+        if !super::filters::valid_ports(r) {
             return Err("Invalid game filter port".into());
         }
     }
@@ -120,6 +117,19 @@ fn game_ranges(p: &Package) -> Result<(String, String)> {
         }
         .into(),
     ))
+}
+pub(super) fn validate_profile(p: &Package, strategy: &str) -> Result<()> {
+    if !strategy.ends_with(".bat") || strategy == "service.bat" {
+        return Err("diagnostic_bad_input".into());
+    }
+    let (exe, _) = arguments(p, strategy, Path::new(""))?;
+    if !p
+        .files
+        .contains_key(&exe.to_string_lossy().replace('\\', "/"))
+    {
+        return Err("Missing winws executable".into());
+    }
+    Ok(())
 }
 fn arguments(p: &Package, strategy: &str, root: &Path) -> Result<(PathBuf, Vec<String>)> {
     let script = p.text(strategy)?;
@@ -292,13 +302,17 @@ fn worker_lock(name: &str) -> Result<OwnedHandle> {
 
 fn prepare_package(mut request: Request, automatic: bool) -> Request {
     if automatic {
-        // Scheduled startup accepts a choice of installed profile and user lists only.
+        // Only user lists and validated game ranges may override installed resources.
         let mut bundled = startup_bundle();
         for file in super::build::USERS {
             let key = format!("lists/{file}");
             if let Some(value) = request.package.files.remove(&key) {
                 bundled.files.insert(key, value);
             }
+        }
+        let key = "utils/game_filter.enabled";
+        if let Some(value) = request.package.files.remove(key) {
+            bundled.files.insert(key.into(), value);
         }
         request.package = bundled;
         request.diagnostics.clear();
@@ -635,6 +649,7 @@ mod tests {
             .keys()
             .filter(|s| s.ends_with(".bat") && *s != "service.bat")
         {
+            validate_profile(&p, k).unwrap();
             arguments(&p, k, Path::new("C:/QA path")).unwrap_or_else(|e| panic!("{k}: {e}"));
         }
     }
@@ -650,6 +665,7 @@ mod tests {
 
     #[test]
     fn ipset_distinguishes_missing_and_empty_in_both_launch_modes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
         let key = "lists/ipset-all.txt";
         let original = startup_bundle().files[key].clone();
         assert!(!original.is_empty());
@@ -665,6 +681,10 @@ mod tests {
                     choice.lists.insert("ipset-all.txt".into(), String::new());
                 }
                 super::super::apply_lists(&mut package, &choice);
+                package.files.insert(
+                    "utils/game_filter.enabled".into(),
+                    STANDARD.encode("mode=udp\ntcp=42\nudp=53,500-502"),
+                );
                 let request = prepare_package(
                     Request {
                         package,
@@ -672,6 +692,10 @@ mod tests {
                         diagnostics: vec![],
                     },
                     automatic,
+                );
+                assert_eq!(
+                    game_ranges(&request.package).unwrap(),
+                    ("12".into(), "53,500-502".into())
                 );
                 assert_eq!(
                     request.package.files[key],

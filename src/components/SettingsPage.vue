@@ -1,9 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { autoEngine, desktop, engineError, ready } from '../engine'
+import {
+  autoEngine,
+  changeAutoStart,
+  savingSelection,
+  desktop,
+  engineError,
+  ready,
+} from '../engine'
 import AppIcon from './AppIcon.vue'
-import { checkForUpdate, availableUpdate, currentAppVersion, type Theme } from '../appState'
+import {
+  checkForUpdate,
+  availableUpdate,
+  currentAppVersion,
+  installUpdate,
+  updateInstallation,
+  type Theme,
+} from '../appState'
 import { localizedError, locale, tr } from '../i18n'
 
 const launch = ref(false),
@@ -15,8 +29,6 @@ type Approval = { available: boolean; authorized: boolean; repairable: boolean }
 const approval = ref<Approval>()
 const approvalPending = ref(false)
 const approvalError = ref('')
-const update = computed(() => availableUpdate.version),
-  checked = computed(() => availableUpdate.checked)
 onMounted(async () => {
   if (desktop)
     try {
@@ -179,36 +191,54 @@ const themes = computed(
           ><code>{{ currentAppVersion }}</code>
         </div>
         <div class="settings-detail">
-          <p class="panel-description setting-note" role="status">
-            <AppIcon :name="checked && !update ? 'check' : 'info'" :size="17" />
+          <div v-if="availableUpdate.version" class="update-release">
+            <div class="update-release-heading">
+              <span class="build-icon"><AppIcon name="download" :size="18" /></span>
+              <div>
+                <h3>{{ tr('Доступно обновление', 'Update available') }}</h3>
+                <code>{{ availableUpdate.version }}</code>
+              </div>
+            </div>
+            <p v-if="availableUpdate.notes" class="update-release-notes">
+              {{ availableUpdate.notes }}
+            </p>
+            <button
+              class="button primary"
+              type="button"
+              :disabled="availableUpdate.checking || updateInstallation.phase !== 'idle'"
+              @click="installUpdate"
+            >
+              <AppIcon name="download" :size="16" />
+              {{ tr('Обновить Obhod', 'Update Obhod') }}
+            </button>
+          </div>
+          <p
+            v-if="availableUpdate.checking || !availableUpdate.version"
+            class="panel-description setting-note"
+            role="status"
+          >
+            <AppIcon :name="availableUpdate.checked ? 'check' : 'info'" :size="17" />
             {{
               availableUpdate.checking
                 ? tr('Проверяем обновления…', 'Checking for updates…')
-                : update
-                  ? tr('Доступна версия', 'Available version') + ' ' + update
-                  : checked
-                    ? tr('Установлена актуальная версия', 'You are up to date')
-                    : availableUpdate.noRelease
-                      ? tr('Обновления не обнаружены.', 'No updates found.')
-                      : tr('Обновления Obhod через GitHub', 'Obhod updates via GitHub')
+                : availableUpdate.checked
+                  ? tr('Установлена актуальная версия', 'You are up to date')
+                  : availableUpdate.noRelease
+                    ? tr('Обновления не обнаружены.', 'No updates found.')
+                    : tr('Обновления Obhod через GitHub', 'Obhod updates via GitHub')
             }}
           </p>
           <p v-if="availableUpdate.error" class="form-error" role="alert">
             {{ localizedError(availableUpdate.error, 'update') }}
           </p>
-          <p v-if="update && availableUpdate.notes" class="panel-description">
-            {{ availableUpdate.notes }}
-          </p>
-          <progress
-            v-if="availableUpdate.busy && availableUpdate.downloaded"
-            :value="availableUpdate.downloaded"
-            :max="availableUpdate.total || undefined"
-          ></progress>
           <div class="settings-actions">
             <button
               class="button"
-              :disabled="!desktop || availableUpdate.busy"
-              @click="checkForUpdate()"
+              type="button"
+              :disabled="
+                !desktop || availableUpdate.checking || updateInstallation.phase !== 'idle'
+              "
+              @click="checkForUpdate"
             >
               <AppIcon
                 name="refresh"
@@ -220,14 +250,6 @@ const themes = computed(
                   ? tr('Проверяем…', 'Checking…')
                   : tr('Проверить обновления', 'Check for updates')
               }}
-            </button>
-            <button
-              v-if="update"
-              class="button primary"
-              :disabled="availableUpdate.busy"
-              @click="checkForUpdate(true)"
-            >
-              {{ tr('Установить обновление', 'Install update') }} {{ update }}
             </button>
           </div>
         </div>
@@ -272,7 +294,13 @@ const themes = computed(
         </label>
         <label class="setting-row">
           <strong>{{ tr('Запускать zapret вместе с Obhod', 'Start zapret with Obhod') }}</strong>
-          <input v-model="autoEngine" class="switch" type="checkbox" :disabled="!ready" />
+          <input
+            :checked="autoEngine"
+            class="switch"
+            type="checkbox"
+            :disabled="!ready || savingSelection"
+            @change="changeAutoStart"
+          />
         </label>
         <div
           v-if="autoEngine || approval?.authorized || approval?.repairable || approvalError"

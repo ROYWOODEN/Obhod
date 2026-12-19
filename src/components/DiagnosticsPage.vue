@@ -6,6 +6,9 @@ import {
   desktop,
   diagnosis,
   diagnose,
+  diagnosticKey,
+  chooseStrategy,
+  savingSelection,
   engine,
   engineError,
   running,
@@ -17,7 +20,6 @@ import {
 import {
   strategies as available,
   strategyLabel,
-  selected as selectedProfile,
   selectedStrategy,
   isFavorite,
   setFavorite,
@@ -83,9 +85,17 @@ const pending = ref(false)
 const stopDialog = ref<HTMLDialogElement>()
 const testing = computed(() => running.value && engine.value.diagnostic)
 const chosenHosts = computed(() => targets.value.filter((host) => selected.value.includes(host)))
+const onlyNumericDns = computed(
+  () =>
+    selectedMethods.value.length === 1 &&
+    selectedMethods.value[0] === 'DNS' &&
+    chosenHosts.value.length > 0 &&
+    chosenHosts.value.every((host) => host.includes(':') || /^\d+\.\d+\.\d+\.\d+$/.test(host)),
+)
 const valid = computed(
   () =>
     ready.value &&
+    !onlyNumericDns.value &&
     !testing.value &&
     !busy.value &&
     !['starting', 'stopping'].includes(engine.value.phase) &&
@@ -96,6 +106,17 @@ const valid = computed(
     Number.isInteger(timeout.value) &&
     timeout.value >= 50 &&
     timeout.value <= 30000,
+)
+const profiles = computed(() =>
+  available.value
+    .filter((item) => strategy.value === '*' || item.id === strategy.value)
+    .map((item) => item.id),
+)
+const stale = computed(
+  () =>
+    diagnosis.results.length > 0 &&
+    diagnosis.key !==
+      diagnosticKey(profiles.value, chosenHosts.value, selectedMethods.value, timeout.value),
 )
 const primaryMethod = computed(() =>
   ['HTTPS', 'TCP', 'ICMP', 'DNS'].find((method) => diagnosis.methods.includes(method)),
@@ -108,12 +129,22 @@ const ranked = computed(() =>
       const average = primary.length
         ? primary.reduce((sum, row) => sum + row.milliseconds, 0) / primary.length
         : Infinity
-      return { result, primary: primary.length, passed: successful.length, average }
+      return {
+        result,
+        applicable: result.rows.filter((row) => row.outcome !== 'skipped').length,
+        primary: primary.length,
+        passed: successful.length,
+        average,
+      }
     })
     .sort((a, b) => b.primary - a.primary || b.passed - a.passed || a.average - b.average),
 )
 const completed = computed(
-  () => !testing.value && diagnosis.total > 0 && diagnosis.results.length === diagnosis.total,
+  () =>
+    !stale.value &&
+    !testing.value &&
+    diagnosis.total > 0 &&
+    diagnosis.results.length === diagnosis.total,
 )
 const recommendation = computed(() =>
   completed.value ? ranked.value.find((item) => item.primary > 0 && !item.result.error) : undefined,
@@ -122,7 +153,7 @@ const recommendedStrategy = computed(() => recommendation.value?.result.strategy
 const recommendedSelected = computed(() => selectedStrategy.value?.id === recommendedStrategy.value)
 function chooseRecommendation() {
   if (!recommendedStrategy.value) return
-  selectedProfile.value = recommendedStrategy.value
+  void chooseStrategy(recommendedStrategy.value)
 }
 function label(id: string) {
   const item = available.value.find((entry) => entry.id === id)
@@ -135,14 +166,11 @@ async function run(stopCurrent = false) {
     return
   }
   stopDialog.value?.close()
-  const profiles = available.value
-    .filter((item) => strategy.value === '*' || item.id === strategy.value)
-    .map((item) => item.id)
-  if (!profiles.length) return
+  if (!profiles.value.length) return
   pending.value = true
   try {
     await diagnose(
-      profiles,
+      profiles.value,
       chosenHosts.value,
       [...selectedMethods.value],
       timeout.value,
@@ -252,6 +280,14 @@ function removeTarget(host: string) {
     </div>
     <p v-if="!desktop" class="panel-description">
       {{ tr('Откройте настольное приложение Obhod.', 'Open the Obhod desktop app.') }}
+    </p>
+    <p v-if="onlyNumericDns" class="warning">
+      {{
+        tr(
+          'Для проверки IP-адресов выберите ICMP, TCP или HTTPS.',
+          'Choose ICMP, TCP or HTTPS to test IP addresses.',
+        )
+      }}
     </p>
     <p v-if="engineError || (engine.diagnostic && engine.error)" class="form-error" role="alert">
       {{ localizedError(engineError || engine.error, 'zapret') }}
@@ -376,14 +412,22 @@ function removeTarget(host: string) {
         {{ testing ? statusText : tr('Результаты', 'Results') }}
         <template v-if="testing && engine.strategy"> · {{ label(engine.strategy) }}</template>
       </p>
+      <p v-if="stale && !testing" role="status" class="warning">
+        {{
+          tr(
+            'Параметры изменились. Для новой рекомендации повторите диагностику.',
+            'Settings changed. Run diagnostics again for a new recommendation.',
+          )
+        }}
+      </p>
       <section v-if="recommendation" class="diagnostic-recommendation" aria-live="polite">
         <p>{{ tr('Лучшая стратегия', 'Best strategy') }}</p>
         <h3>{{ label(recommendedStrategy) }}</h3>
         <p>
-          {{ recommendation.passed }} / {{ recommendation.result.rows.length }}
+          {{ recommendation.passed }} / {{ recommendation.applicable }}
           {{ tr('проверок пройдено', 'checks passed') }} · {{ primaryMethod }}
         </p>
-        <p v-if="recommendation.passed < recommendation.result.rows.length" class="status warning">
+        <p v-if="recommendation.passed < recommendation.applicable" class="status warning">
           {{ tr('Есть недоступные цели или методы', 'Some targets or probes failed') }}
         </p>
         <div class="panel-actions">
@@ -391,7 +435,9 @@ function removeTarget(host: string) {
             class="button primary"
             type="button"
             :disabled="
-              recommendedSelected || !available.some((item) => item.id === recommendedStrategy)
+              savingSelection ||
+              recommendedSelected ||
+              !available.some((item) => item.id === recommendedStrategy)
             "
             @click="chooseRecommendation"
           >
@@ -441,7 +487,7 @@ function removeTarget(host: string) {
         }}</strong>
       </div>
       <details
-        v-for="{ result, passed } in ranked"
+        v-for="{ result, passed, applicable } in ranked"
         :key="result.strategy"
         class="diagnostic-result"
         :open="result.strategy === recommendedStrategy"
@@ -451,15 +497,17 @@ function removeTarget(host: string) {
           <span
             class="status"
             :class="{
-              healthy: passed > 0 && passed === result.rows.length,
-              warning: passed > 0 && passed < result.rows.length,
-              'probe-failed': !passed,
+              healthy: passed > 0 && passed === applicable,
+              warning: passed > 0 && passed < applicable,
+              'probe-failed': !passed && !!applicable,
             }"
           >
             {{
               result.error
                 ? tr('Ошибка', 'Error')
-                : result.rows.filter((r) => r.outcome === 'ok').length + ' / ' + result.rows.length
+                : applicable
+                  ? passed + ' / ' + applicable
+                  : tr('Не применимо', 'Not applicable')
             }}
           </span>
         </summary>
@@ -472,7 +520,13 @@ function removeTarget(host: string) {
                   <td>{{ row.host }}</td>
                   <td>{{ row.method }}</td>
                   <td>
-                    <span class="status" :class="row.outcome === 'ok' ? 'healthy' : 'probe-failed'"
+                    <span v-if="row.outcome === 'skipped'" class="status">{{
+                      tr('DNS не нужен для IP', 'DNS not needed for IP')
+                    }}</span>
+                    <span
+                      v-else
+                      class="status"
+                      :class="row.outcome === 'ok' ? 'healthy' : 'probe-failed'"
                       ><i></i>
                       {{
                         row.outcome === 'ok'
@@ -484,7 +538,9 @@ function removeTarget(host: string) {
                             : tr('Нет ответа', 'Failed')
                       }}
                     </span>
-                    <small class="probe-time">{{ row.milliseconds }} {{ tr('мс', 'ms') }}</small>
+                    <small v-if="row.outcome !== 'skipped'" class="probe-time"
+                      >{{ row.milliseconds }} {{ tr('мс', 'ms') }}</small
+                    >
                   </td>
                 </tr>
               </tbody>

@@ -6,10 +6,18 @@ import HomePage from './components/HomePage.vue'
 import CatalogPage from './components/CatalogPage.vue'
 import DiagnosticsPage from './components/DiagnosticsPage.vue'
 import ListsPage from './components/ListsPage.vue'
+import ZapretPage from './components/ZapretPage.vue'
 import LogsPage from './components/LogsPage.vue'
 import TelegramSettings from './components/TelegramSettings.vue'
 import SettingsPage from './components/SettingsPage.vue'
-import { initializeUpdates, availableUpdate, currentAppVersion, type Theme } from './appState'
+import UpdateDialog from './components/UpdateDialog.vue'
+import {
+  initializeUpdates,
+  availableUpdate,
+  currentAppVersion,
+  installUpdate,
+  type Theme,
+} from './appState'
 import { tr } from './i18n'
 import { initializeEngine } from './engine'
 import { subscribeProxy } from './telegramProxy'
@@ -22,6 +30,7 @@ const navigation = computed(
         pages: [
           { path: '/', label: tr('Главная', 'Home'), icon: 'home' },
           { path: '/strategies', label: tr('Стратегии', 'Strategies'), icon: 'sliders' },
+          { path: '/zapret', label: tr('Настройки Zapret', 'Zapret settings'), icon: 'shield' },
           { path: '/telegram', label: 'Telegram Proxy', icon: 'send' },
           { path: '/lists', label: tr('Списки', 'Lists'), icon: 'list' },
         ],
@@ -96,7 +105,7 @@ watchEffect(() => {
 
 let proxySubscription: ReturnType<typeof subscribeProxy> | undefined
 onMounted(() => {
-  void initializeUpdates()
+  initializeUpdates()
   void initializeEngine()
   proxySubscription = subscribeProxy()
   window.addEventListener('hashchange', updateLocation)
@@ -160,21 +169,33 @@ onUnmounted(() => {
         </div>
       </nav>
       <div class="sidebar-footer">
+        <button
+          v-if="availableUpdate.version"
+          class="button primary build-update-button"
+          type="button"
+          :disabled="availableUpdate.checking"
+          :title="tr('Обновить до', 'Update to') + ' ' + availableUpdate.version"
+          :aria-label="tr('Обновить до', 'Update to') + ' ' + availableUpdate.version"
+          @click="installUpdate"
+        >
+          <AppIcon name="download" :size="19" />
+          <span class="build-copy">
+            <strong>{{ tr('Обновить Obhod', 'Update Obhod') }}</strong>
+            <code>{{ availableUpdate.version }}</code>
+          </span>
+        </button>
         <a
+          v-else
           class="build-card"
           href="#/settings?section=updates"
           :title="tr('Версия и обновления Obhod', 'Obhod version and updates')"
           :aria-label="tr('Версия и обновления Obhod', 'Obhod version and updates')"
         >
           <span class="build-icon"><AppIcon name="layers" :size="17" /></span>
-          <span class="build-copy"
-            ><strong>Obhod</strong
-            ><small>{{
-              availableUpdate.version
-                ? tr('Доступно обновление', 'Update available')
-                : tr('Версия приложения', 'App version')
-            }}</small></span
-          >
+          <span class="build-copy">
+            <strong>Obhod</strong>
+            <small>{{ tr('Версия приложения', 'App version') }}</small>
+          </span>
           <code>{{ currentAppVersion }}</code>
         </a>
       </div>
@@ -216,7 +237,8 @@ onUnmounted(() => {
       <main ref="main" class="content" tabindex="-1">
         <HomePage v-if="page.path === '/'" />
         <CatalogPage v-else-if="page.path === '/strategies'" />
-        <ListsPage v-else-if="page.path === '/lists'" />
+        <ZapretPage v-else-if="page.path === '/zapret'" />
+        <ListsPage v-else-if="page.path === '/lists'" :ipset="query.get('file') === 'ipset'" />
         <DiagnosticsPage
           v-else-if="page.path === '/diagnostics'"
           :strategy="query.get('strategy')"
@@ -241,4 +263,5 @@ onUnmounted(() => {
     </div>
   </div>
   <DriverConflictDialog />
+  <UpdateDialog />
 </template>

@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::VecDeque,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
@@ -8,7 +7,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
@@ -17,7 +16,7 @@ const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const DEFAULT_PORT: u16 = 1443;
 const START_TIMEOUT: Duration = Duration::from_secs(25);
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
-const LOG_LIMIT: usize = 140;
+
 type ProxyResult<T> = Result<T, &'static str>;
 
 #[derive(Clone, Copy, PartialEq, Serialize)]
@@ -51,14 +50,6 @@ pub(crate) struct Preferences {
 }
 
 #[derive(Clone, Serialize)]
-pub(crate) struct LogEntry {
-    id: u32,
-    time: u64,
-    event: &'static str,
-    detail: Option<String>,
-}
-
-#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Snapshot {
     revision: u32,
@@ -68,7 +59,7 @@ pub(crate) struct Snapshot {
     auto_start: bool,
     default_domains: bool,
     version: Option<String>,
-    logs: Vec<LogEntry>,
+    connection_revision: u32,
 }
 
 #[derive(Serialize)]
@@ -98,7 +89,7 @@ struct Runtime {
     closing: bool,
     revision: u32,
     version: Option<String>,
-    logs: VecDeque<LogEntry>,
+    connection_revision: u32,
 }
 
 impl Runtime {
@@ -115,7 +106,7 @@ impl Runtime {
             auto_start: self.settings.as_ref().is_some_and(|s| s.auto_start),
             default_domains: self.settings.as_ref().is_none_or(|s| s.default_domains),
             version: self.version.clone(),
-            logs: self.logs.iter().cloned().collect(),
+            connection_revision: self.connection_revision,
         }
     }
 
@@ -126,16 +117,6 @@ impl Runtime {
             &format!("{} {}", event, detail.as_deref().unwrap_or("")),
         );
         self.revision += 1;
-        self.logs.truncate(LOG_LIMIT - 1);
-        self.logs.push_front(LogEntry {
-            id: self.revision,
-            time: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            event,
-            detail,
-        });
         let _ = app.emit("telegram-proxy:changed", self.snapshot());
     }
 
@@ -173,7 +154,7 @@ impl Proxy {
             closing: false,
             revision: 0,
             version: None,
-            logs: VecDeque::new(),
+            connection_revision: 0,
         })))
     }
 
@@ -190,7 +171,7 @@ impl Proxy {
         }
     }
 
-    fn start(&self, app: &AppHandle) -> ProxyResult<Snapshot> {
+    pub(crate) fn start(&self, app: &AppHandle) -> ProxyResult<Snapshot> {
         let mut state = self.0.lock().unwrap();
         self.start_locked(app, &mut state)?;
         Ok(state.snapshot())
@@ -250,6 +231,11 @@ impl Proxy {
         Ok(state.snapshot())
     }
 
+    pub(crate) fn should_restore(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        matches!(s.phase, Phase::Running | Phase::Starting) || s.restart
+    }
+
     pub(crate) fn has_process(&self) -> bool {
         self.0.lock().unwrap().process.is_some()
     }
@@ -279,6 +265,8 @@ impl Proxy {
                 .filter(|version| version.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
             {
                 state.version = Some(version.chars().take(32).collect());
+                state.revision += 1;
+                let _ = app.emit("telegram-proxy:changed", state.snapshot());
             }
             if lower.contains("secret") || lower.contains("tg://") || lower.contains("t.me/proxy") {
                 continue;
@@ -289,7 +277,12 @@ impl Proxy {
                 .replace(secret, "[redacted]")
                 .replace(&secret.to_ascii_uppercase(), "[redacted]");
             if !text.is_empty() && !text.ends_with("====") {
-                state.broadcast(app, "output", Some(text.chars().take(500).collect()));
+                drop(state);
+                crate::journal::record(
+                    app,
+                    "telegram",
+                    &format!("output {}", text.chars().take(500).collect::<String>()),
+                );
             }
         }
     }
@@ -386,20 +379,23 @@ fn load_settings(path: &Path) -> ProxyResult<Settings> {
     }
 }
 
-fn save_settings(path: &Path, settings: &Settings) -> ProxyResult<()> {
+fn prepare_settings(path: &Path, settings: &Settings) -> ProxyResult<tempfile::NamedTempFile> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(|_| "settings_save_failed")?;
     let parent = path.parent().ok_or("settings_save_failed")?;
-    let result = (|| -> io::Result<()> {
+    (|| -> io::Result<_> {
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        return Err("settings_save_failed");
-    }
+        Ok(file)
+    })()
+    .map_err(|_| "settings_save_failed")
+}
+
+fn save_settings(path: &Path, settings: &Settings) -> ProxyResult<()> {
+    prepare_settings(path, settings)?
+        .persist(path)
+        .map_err(|_| "settings_save_failed")?;
     Ok(())
 }
 
@@ -518,8 +514,11 @@ pub(crate) fn proxy_snapshot(proxy: State<'_, Proxy>) -> Snapshot {
 }
 
 #[tauri::command]
-pub(crate) fn proxy_start(app: AppHandle, proxy: State<'_, Proxy>) -> ProxyResult<Snapshot> {
-    proxy.start(&app)
+pub(crate) async fn proxy_start(app: AppHandle, proxy: State<'_, Proxy>) -> ProxyResult<Snapshot> {
+    let proxy = proxy.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || proxy.start(&app))
+        .await
+        .map_err(|_| "spawn_failed")?
 }
 
 #[tauri::command]
@@ -528,16 +527,29 @@ pub(crate) fn proxy_stop(app: AppHandle, proxy: State<'_, Proxy>) -> ProxyResult
 }
 
 #[tauri::command]
-pub(crate) fn proxy_restart(app: AppHandle, proxy: State<'_, Proxy>) -> ProxyResult<Snapshot> {
-    proxy.stop(&app, true)
+pub(crate) async fn proxy_restart(
+    app: AppHandle,
+    proxy: State<'_, Proxy>,
+) -> ProxyResult<Snapshot> {
+    let proxy = proxy.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || proxy.stop(&app, true))
+        .await
+        .map_err(|_| "spawn_failed")?
 }
 
 #[tauri::command]
-pub(crate) fn proxy_configure(
+pub(crate) async fn proxy_configure(
     app: AppHandle,
     proxy: State<'_, Proxy>,
     preferences: Preferences,
 ) -> ProxyResult<Snapshot> {
+    let proxy = proxy.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || configure(&app, &proxy, preferences))
+        .await
+        .map_err(|_| "settings_save_failed")?
+}
+
+fn configure(app: &AppHandle, proxy: &Proxy, preferences: Preferences) -> ProxyResult<Snapshot> {
     if preferences.port == 0 {
         return Err("invalid_port");
     }
@@ -566,12 +578,15 @@ pub(crate) fn proxy_configure(
         state.path.as_deref().ok_or("settings_unavailable")?,
         &settings,
     )?;
+    if current.is_none_or(|old| old.port != settings.port || old.secret != settings.secret) {
+        state.connection_revision += 1;
+    }
     state.settings = Some(settings);
     if state.process.is_none() {
         state.phase = Phase::Stopped;
         state.failure = None;
     }
-    state.broadcast(&app, "settings_saved", None);
+    state.broadcast(app, "settings_saved", None);
     Ok(state.snapshot())
 }
 
@@ -593,6 +608,13 @@ pub(crate) async fn proxy_rotate_secret(
     app: AppHandle,
     proxy: State<'_, Proxy>,
 ) -> ProxyResult<Snapshot> {
+    let proxy = proxy.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || rotate(app, proxy))
+        .await
+        .map_err(|_| "settings_save_failed")?
+}
+
+fn rotate(app: AppHandle, proxy: Proxy) -> ProxyResult<Snapshot> {
     let mut state = proxy.0.lock().unwrap();
     if state.phase == Phase::Stopping || state.phase == Phase::Starting {
         return Err("proxy_busy");
@@ -604,6 +626,7 @@ pub(crate) async fn proxy_rotate_secret(
         .clone();
     settings.secret = new_secret()?;
     let path = state.path.clone().ok_or("settings_unavailable")?;
+    let prepared = prepare_settings(&path, &settings)?;
     let restart = state.process.is_some();
     if let Some(process) = &mut state.process {
         crate::updates::allow_start(&app)?;
@@ -614,11 +637,21 @@ pub(crate) async fn proxy_rotate_secret(
         state.failure = None;
         state.broadcast(&app, "stopped", None);
     }
-    save_settings(&path, &settings)?;
+    if prepared.persist(&path).is_err() {
+        if restart {
+            let _ = proxy.start_locked(&app, &mut state);
+        }
+        return Err("settings_save_failed");
+    }
+    state.connection_revision += 1;
     state.settings = Some(settings);
     state.broadcast(&app, "secret_rotated", None);
     if restart {
-        proxy.start_locked(&app, &mut state)?;
+        if let Err(reason) = proxy.start_locked(&app, &mut state) {
+            if state.phase != Phase::Failed {
+                state.fail(&app, reason);
+            }
+        }
     }
     Ok(state.snapshot())
 }
@@ -634,4 +667,26 @@ pub(crate) fn proxy_open_telegram(app: AppHandle, proxy: State<'_, Proxy>) -> Pr
     app.opener()
         .open_url(link, None::<&str>)
         .map_err(|_| "telegram_open_failed")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_settings_leave_current_key_intact_until_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("telegram-proxy.json");
+        let current = load_settings(&path).unwrap();
+        let mut next = current.clone();
+        next.secret = new_secret().unwrap();
+        let staged = prepare_settings(&path, &next).unwrap();
+        assert_eq!(load_settings(&path).unwrap().secret, current.secret);
+        drop(staged);
+        assert_eq!(load_settings(&path).unwrap().secret, current.secret);
+        prepare_settings(&path, &next)
+            .unwrap()
+            .persist(&path)
+            .unwrap();
+        assert_eq!(load_settings(&path).unwrap().secret, next.secret);
+    }
 }

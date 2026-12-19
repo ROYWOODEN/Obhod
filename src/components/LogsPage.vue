@@ -4,19 +4,34 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import AppIcon from './AppIcon.vue'
 import { activity, logText } from '../appState'
 import { locale, localizedError, tr } from '../i18n'
-import { proxy, proxyMessage } from '../telegramProxy'
+import { listen } from '@tauri-apps/api/event'
+import { proxyMessage } from '../telegramProxy'
 
-type Entry = { source: string; time: number; message: string }
+type Entry = { id: string; source: string; time: number; message: string }
 const saved = ref<Entry[]>([]),
   logError = ref('')
-let timer: number | undefined
-async function refresh() {
+let dispose: (() => void) | undefined
+let closed = false
+onMounted(async () => {
+  if (!isTauri()) return
   try {
-    saved.value = await invoke<Entry[]>('journal_entries')
+    dispose = await listen<Entry>('journal-entry', ({ payload }) => {
+      if (saved.value.some((entry) => entry.id === payload.id)) return
+      saved.value.push(payload)
+      if (saved.value.length > 1500) saved.value.shift()
+    })
+    if (closed) return dispose()
+    const history = await invoke<Entry[]>('journal_entries')
+    const ids = new Set(history.map((entry) => entry.id))
+    saved.value = [...history, ...saved.value.filter((entry) => !ids.has(entry.id))].slice(-1500)
   } catch (e) {
     logError.value = String(e)
   }
-}
+})
+onUnmounted(() => {
+  closed = true
+  dispose?.()
+})
 async function showFolder() {
   try {
     await invoke('journal_folder')
@@ -24,13 +39,7 @@ async function showFolder() {
     logError.value = String(e)
   }
 }
-onMounted(() => {
-  if (isTauri()) {
-    void refresh()
-    timer = window.setInterval(refresh, 3000)
-  }
-})
-onUnmounted(() => clearInterval(timer))
+
 const props = defineProps<{ source: string }>()
 const sourceNames = computed<Record<string, string>>(() => ({
   zapret: 'zapret',
@@ -52,15 +61,6 @@ const entries = computed(() => {
     id: `local-${item.id}`,
     message: logText(item.event, item.detail),
   }))
-  const process = (proxy.value?.logs ?? []).map((item) => ({
-    id: `proxy-${item.id}`,
-    source: 'telegram',
-    time: item.time * 1000,
-    message:
-      item.event === 'output'
-        ? (item.detail ?? '')
-        : [proxyMessage(item.event), item.detail].filter(Boolean).join(' · '),
-  }))
   const historical = saved.value.map((e, i) => {
     let message = e.message
     if (e.source === 'zapret' && e.message.startsWith('failed '))
@@ -71,9 +71,9 @@ const entries = computed(() => {
       const code = e.message.split(' ', 1)[0]!
       message = e.message.replace(code, proxyMessage(code))
     }
-    return { ...e, id: 'disk-' + i, message }
+    return { ...e, id: e.id || 'disk-' + i, message }
   })
-  return [...local, ...(isTauri() ? historical : process)]
+  return [...local, ...historical]
     .filter(
       (item) =>
         (!source.value || item.source === source.value) &&

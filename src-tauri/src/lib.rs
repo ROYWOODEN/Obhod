@@ -11,6 +11,14 @@ mod zapret;
 use tauri::{Manager, RunEvent};
 use telegram_proxy::Proxy;
 
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
@@ -76,7 +84,15 @@ pub fn run() {
             updates::update_check,
             updates::update_install,
             #[cfg(windows)]
+            updates::update_can_restore,
+            #[cfg(windows)]
+            updates::update_restore,
+            #[cfg(windows)]
+            updates::update_discard_restore,
+            #[cfg(windows)]
             zapret::engine_build,
+            #[cfg(windows)]
+            zapret::filters::engine_ipset,
             #[cfg(windows)]
             zapret::engine_status,
             #[cfg(windows)]
@@ -89,6 +105,8 @@ pub fn run() {
             zapret::engine_stop,
             #[cfg(windows)]
             zapret::engine_preferences,
+            #[cfg(windows)]
+            zapret::engine_reset_preferences,
             #[cfg(windows)]
             zapret::engine_configure,
             telegram_proxy::proxy_snapshot,
