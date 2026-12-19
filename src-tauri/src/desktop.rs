@@ -174,23 +174,30 @@ pub(crate) fn install_tray(app: &AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             OPEN => show_main_window(app),
             "engine-start" => {
-                if let Err(e) = crate::zapret::engine_start(app.clone()) {
-                    crate::journal::record(app, "zapret", &e);
-                    show_main_window(app);
-                }
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = crate::zapret::engine_start(app.clone(), None).await {
+                        crate::journal::record(&app, "zapret", &e);
+                        show_main_window(&app);
+                    }
+                });
             }
             "engine-stop" => crate::zapret::engine_stop(app.clone()),
             "proxy-start" => {
-                if let Err(e) = crate::telegram_proxy::proxy_start(app.clone(), app.state()) {
-                    crate::journal::record(app, "telegram", e);
-                    show_main_window(app);
-                }
+                let app = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if let Err(e) = app.state::<crate::telegram_proxy::Proxy>().start(&app) {
+                        crate::journal::record(&app, "telegram", e);
+                        show_main_window(&app);
+                    }
+                });
             }
             "proxy-stop" => {
                 if let Err(e) = crate::telegram_proxy::proxy_stop(app.clone(), app.state()) {
                     crate::journal::record(app, "telegram", e);
                 }
             }
+            EXIT if crate::updates::update_in_progress(app) => show_main_window(app),
             EXIT => app.exit(0),
             _ => {}
         })
@@ -247,8 +254,8 @@ pub(crate) fn show_main_window(app: &AppHandle) {
 pub(crate) fn on_window_event(window: &Window, event: &WindowEvent) {
     if let WindowEvent::CloseRequested { api, .. } = event {
         if window.label() == MAIN_WINDOW
-            && window.app_handle().tray_by_id(TRAY_ID).is_some()
-            && window.hide().is_ok()
+            && (crate::updates::update_in_progress(window.app_handle())
+                || (window.app_handle().tray_by_id(TRAY_ID).is_some() && window.hide().is_ok()))
         {
             api.prevent_close();
         }

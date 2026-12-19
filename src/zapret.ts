@@ -59,6 +59,7 @@ export function setFavorite(strategy: string, value: boolean) {
 }
 
 export function getList(file: ListFile) {
+  if (file === 'ipset-all.txt') return lists[file] ?? ''
   return lists[file] ?? bundledBuild.value?.original[file] ?? ''
 }
 

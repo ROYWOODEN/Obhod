@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
-import { addLog } from '../appState'
+import { chooseStrategy, engineError, ready, savingSelection } from '../engine'
 import { tr } from '../i18n'
 import {
   bundledBuild,
@@ -9,7 +9,6 @@ import {
   isFavorite,
   setFavorite,
   strategyLabel,
-  selected,
   selectedStrategy,
 } from '../zapret'
 
@@ -22,10 +21,7 @@ const visibleStrategies = computed(() =>
       strategyLabel(item).toLowerCase().includes(search.value.trim().toLowerCase()),
   ),
 )
-function chooseStrategy(item: { id: string; name: string }) {
-  selected.value = item.id
-  addLog('strategy', item.name)
-}
+
 function toggleFavorite(id: string) {
   setFavorite(id, !isFavorite(id))
 }
@@ -36,6 +32,7 @@ function toggleFavorite(id: string) {
     <h1 tabindex="-1">{{ tr('Стратегии', 'Strategies') }}</h1>
     <p v-if="bundledBuild">Flowseal {{ bundledBuild.version }}</p>
   </div>
+  <p v-if="engineError" class="form-error" role="alert">{{ engineError }}</p>
   <section class="surface data-panel" :aria-label="tr('Стратегии', 'Strategies')">
     <div v-if="strategies.length" class="data-toolbar">
       <div class="segments">
@@ -92,8 +89,8 @@ function toggleFavorite(id: string) {
               <button
                 class="button small"
                 type="button"
-                :disabled="selectedStrategy?.id === item.id"
-                @click="chooseStrategy(item)"
+                :disabled="!ready || savingSelection || selectedStrategy?.id === item.id"
+                @click="chooseStrategy(item.id)"
               >
                 {{ tr('Выбрать', 'Select') }}
               </button>

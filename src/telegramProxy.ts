@@ -11,13 +11,12 @@ export type ProxyPreferences = {
   defaultDomains: boolean
   rotateSecret: boolean
 }
-type LogEntry = { id: number; time: number; event: string; detail: string | null }
 type Snapshot = Omit<ProxyPreferences, 'rotateSecret'> & {
   revision: number
   phase: Phase
   failure: string | null
   version: string | null
-  logs: LogEntry[]
+  connectionRevision: number
 }
 
 export const proxyDesktop = isTauri()

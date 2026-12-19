@@ -13,7 +13,8 @@ import {
   type ListFile,
 } from '../zapret'
 
-const activeFile = ref<ListFile>(files[0])
+const props = defineProps<{ ipset: boolean }>()
+const activeFile = ref<ListFile>(props.ipset ? files[3] : files[0])
 const definitions = computed(() => [
   {
     file: files[0],
@@ -35,10 +36,10 @@ const definitions = computed(() => [
   },
   {
     file: files[3],
-    title: tr('IPSet', 'IPSet'),
+    title: tr('IPSet · Мои адреса', 'IPSet · My addresses'),
     hint: tr(
-      'IP-адреса и сети CIDR для фильтра IPSet этой сборки.',
-      'IP addresses and CIDR ranges for this build’s IPSet filter.',
+      'Личные IP и сети CIDR. Используются в режимах «По списку» и «Только мои».',
+      'Personal IPs and CIDR networks used in By list and Personal only modes.',
     ),
   },
 ])
@@ -130,6 +131,9 @@ function exportList() {
         ></textarea>
       </label>
       <div class="list-actions">
+        <a v-if="activeFile === files[3]" class="text-action" href="#/zapret">{{
+          tr('Настроить IPSet', 'Configure IPSet')
+        }}</a>
         <button class="button" type="button" @click="text = tidyList(text, 'sort')">
           {{ tr('Сортировать', 'Sort') }}
         </button>

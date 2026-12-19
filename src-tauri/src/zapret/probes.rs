@@ -39,6 +39,11 @@ impl Plan {
             && !self.hosts.is_empty()
             && !self.methods.is_empty()
             && self.methods.len() <= 4
+            && (self.methods.iter().any(|method| *method != Method::Dns)
+                || self
+                    .hosts
+                    .iter()
+                    .any(|host| host.parse::<IpAddr>().is_err()))
             && (50..=30000).contains(&self.timeout)
             && self.hosts.iter().all(|host| {
                 host.parse::<IpAddr>().is_ok()
@@ -66,9 +71,20 @@ impl Plan {
             let timeout = Duration::from_millis(self.timeout);
             let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
             let mut tasks = tokio::task::JoinSet::new();
+            let mut rows = Vec::new();
             for host in &self.hosts {
                 for &method in &self.methods {
                     let host = host.clone();
+                    if method == Method::Dns && host.parse::<IpAddr>().is_ok() {
+                        rows.push(ResultRow {
+                            host,
+                            method,
+                            outcome: "skipped",
+                            milliseconds: 0,
+                            status: None,
+                        });
+                        continue;
+                    }
                     let client = client.clone();
                     let limit = limit.clone();
                     tasks.spawn(async move {
@@ -92,7 +108,6 @@ impl Plan {
                     });
                 }
             }
-            let mut rows = Vec::new();
             while !cancelled() {
                 match tokio::time::timeout(Duration::from_millis(100), tasks.join_next()).await {
                     Ok(Some(Ok(row))) => rows.push(row),
@@ -214,6 +229,29 @@ async fn probe(
                 .await
                 .ok()?
                 .then_some(None)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn skip_numeric_dns_without_network() {
+        let mut plan = Plan {
+            strategies: vec!["general.bat".into()],
+            hosts: vec!["127.0.0.1".into(), "::1".into()],
+            methods: vec![Method::Dns],
+            timeout: 3000,
+        };
+        assert!(!plan.valid());
+        let rows = plan.run(|| false);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.outcome == "skipped"));
+        plan.hosts.push("example.org".into());
+        assert!(plan.valid());
+        for invalid in ["test_host.example", "-test.example", "test..example"] {
+            plan.hosts = vec![invalid.into()];
+            assert!(!plan.valid());
         }
     }
 }

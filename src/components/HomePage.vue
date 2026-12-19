@@ -8,13 +8,23 @@ import {
   engineError,
   busy,
   ready,
+  desktop,
+  chooseStrategy,
+  savingSelection,
+  loadingEngine,
+  configurationError,
+  loadEngine,
   running,
   statusText,
   toggleEngine,
   startEngine,
   applySelectedStrategy,
+  pendingRestart,
+  filters,
+  gameNames,
+  ipNames,
 } from '../engine'
-import { addLog } from '../appState'
+
 import { localizedError, tr } from '../i18n'
 import {
   proxy,
@@ -25,24 +35,18 @@ import {
   proxyPending,
   proxyActive,
 } from '../telegramProxy'
-import {
-  bundledBuild,
-  strategies,
-  selected,
-  selectedStrategy,
-  isFavorite,
-  strategyLabel,
-} from '../zapret'
-const strategy = computed({
-  get: () => selectedStrategy.value?.id ?? '',
-  set: (id) => {
-    selected.value = id
-    if (selectedStrategy.value) addLog('strategy', selectedStrategy.value.name)
-  },
-})
+import { bundledBuild, strategies, selectedStrategy, isFavorite, strategyLabel } from '../zapret'
+const strategy = computed(() => selectedStrategy.value?.id ?? '')
+function changeStrategy(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const id = select.value
+  select.value = strategy.value
+  void chooseStrategy(id)
+}
 const launching = ref(false)
 const favoriteItems = computed(() => strategies.value.filter((s) => isFavorite(s.id)))
 const otherItems = computed(() => strategies.value.filter((s) => !isFavorite(s.id)))
+const shownFilters = computed(() => (running.value ? engine.value.filters : filters.value))
 const selectionChanged = computed(
   () =>
     engine.value.phase === 'running' &&
@@ -145,7 +149,12 @@ async function toggleAll() {
       <div v-if="bundledBuild" class="component-fields">
         <label class="field"
           ><span>{{ tr('Стратегия', 'Strategy') }}</span>
-          <select v-model="strategy" class="input">
+          <select
+            :value="strategy"
+            :disabled="!ready || savingSelection"
+            class="input"
+            @change="changeStrategy"
+          >
             <optgroup v-if="favoriteItems.length" :label="tr('Избранное', 'Favorites')">
               <option v-for="item in favoriteItems" :key="item.id" :value="item.id">
                 {{ strategyLabel(item) }}
@@ -159,10 +168,28 @@ async function toggleAll() {
           </select>
         </label>
       </div>
+      <a v-if="ready" class="panel-description" href="#/zapret">
+        {{ tr('Игровой фильтр', 'Game filter') }} · {{ gameNames[shownFilters.game] }} <br />IPSet ·
+        {{ ipNames[shownFilters.ipset] }}
+      </a>
       <p v-if="engineError || engine.error" class="form-error" role="alert">
         {{ localizedError(engineError || engine.error, 'zapret') }} ·
         <a href="#/logs?source=zapret">{{ tr('Журнал', 'Logs') }}</a>
       </p>
+      <div v-if="!ready && desktop && !loadingEngine" class="panel-actions">
+        <button type="button" class="button" :disabled="loadingEngine" @click="loadEngine()">
+          {{ tr('Повторить загрузку', 'Retry loading') }}
+        </button>
+        <button
+          v-if="configurationError"
+          type="button"
+          class="button"
+          :disabled="loadingEngine"
+          @click="loadEngine(true)"
+        >
+          {{ tr('Сбросить настройки zapret', 'Reset zapret settings') }}
+        </button>
+      </div>
       <p v-if="running" class="panel-description">
         {{ tr('Запущенная стратегия', 'Active strategy') }} ·
         {{ engine.strategy }}
@@ -172,20 +199,24 @@ async function toggleAll() {
           class="button"
           :class="{ primary: !running }"
           type="button"
-          :disabled="!ready || busy || engine.phase === 'stopping'"
+          :disabled="(!ready && !running) || busy || engine.phase === 'stopping'"
           @click="toggleEngine"
         >
           <AppIcon :name="running ? 'stop' : 'play'" :size="16" />
           {{ running ? tr('Остановить', 'Stop') : tr('Запустить', 'Start') }}
         </button>
         <button
-          v-if="selectionChanged"
+          v-if="selectionChanged || pendingRestart"
           type="button"
           class="button primary"
           :disabled="busy"
           @click="applySelectedStrategy"
         >
-          {{ tr('Применить стратегию', 'Apply strategy') }}
+          {{
+            pendingRestart
+              ? tr('Перезапустить', 'Restart')
+              : tr('Применить стратегию', 'Apply strategy')
+          }}
         </button>
         <a v-else class="text-action" href="#/strategies"
           >{{ tr('Стратегии', 'Strategies') }} <AppIcon name="arrow" :size="15"

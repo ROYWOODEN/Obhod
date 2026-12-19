@@ -6,14 +6,7 @@ import { proxy, proxyPending, proxyRequest, type ProxyConnection } from '../tele
 defineProps<{ compact?: boolean }>()
 const connection = ref<ProxyConnection>()
 const feedback = ref<'link' | 'secret' | 'manual' | 'openFailed'>()
-watch(
-  () => proxy.value?.revision,
-  (_, previous) => {
-    if (proxy.value?.logs[0]?.event === 'secret_rotated' && proxy.value.revision !== previous)
-      hideConnection()
-  },
-)
-watch(() => proxy.value?.port, hideConnection)
+watch(() => proxy.value?.connectionRevision, hideConnection)
 function hideConnection() {
   connection.value = undefined
   feedback.value = undefined
